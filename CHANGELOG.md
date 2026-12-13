@@ -6,6 +6,15 @@ Forked and reworked as **client-only** — the encrypted Sendspin client.
 
 ### Fixed
 
+- **Malgo output: stop burning idle CPU between tracks.** The output device was
+  opened on `stream/start` but only closed in `PlayerV2.Close`, so after the
+  first track miniaudio's real-time callback kept firing at the device period —
+  converting silence — for the life of the process. `onStreamEnd` now closes
+  (and the next stream reopens) the device.
+- **Malgo output: no more 1 ms busy-poll in `Write` when the ring is full.** A
+  stalled callback turned the full-ring wait into a ~kHz spin. `Write` now
+  blocks on a channel the audio callback signals after each drain, keeping the
+  50 ms stall timeout so a genuinely dead callback still errors out.
 - **Playback cutouts ("few seconds of audio, then ~10–15s silence, then
   resumption") from scheduler late-drop storms.** The scheduler dropped any
   buffer more than 50ms past its play time, but once the pipeline slipped that

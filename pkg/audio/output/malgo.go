@@ -41,7 +41,11 @@ type Malgo struct {
 
 	// Ring buffer for callback-based playback
 	ringBuffer *RingBuffer
-	mu         sync.Mutex
+	// drained is signaled by the real-time callback each time it reads (and
+	// thus frees) samples, so Write blocks on it instead of busy-polling when
+	// the ring is full. Buffered so a drain notification is never lost.
+	drained chan struct{}
+	mu      sync.Mutex
 
 	// scratch is reused by the audio callback so the real-time audio thread
 	// never allocates (allocation churn there triggers GC stop-the-world
@@ -141,6 +145,7 @@ func NewMalgo(deviceName string) Output {
 		ctx:        ctx,
 		cancel:     cancel,
 		deviceName: deviceName,
+		drained:    make(chan struct{}, 1),
 		volume:     100,
 		muted:      false,
 	}
@@ -235,6 +240,18 @@ func matchDevice(devices []PlaybackDevice, requested string) (*PlaybackDevice, e
 func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// Drop any drain notifications left over from a previous stream/format so
+	// the first full-ring block on the new device waits on a fresh callback
+	// drain rather than a stale one.
+	for {
+		select {
+		case <-m.drained:
+		default:
+			goto drained
+		}
+	}
+drained:
 
 	// If already initialized with same format, reuse the device — but
 	// re-sync to silence first: samples left in the ring from the previous
@@ -393,8 +410,7 @@ func (m *Malgo) Write(samples []int32) error {
 	}
 
 	const (
-		retryInterval = 1 * time.Millisecond
-		maxStallTime  = 50 * time.Millisecond
+		maxStallTime = 50 * time.Millisecond
 	)
 
 	volumedSamples := applyVolumeScratch(samples, m.volume, m.muted, &m.volScratch)
@@ -409,16 +425,24 @@ func (m *Malgo) Write(samples []int32) error {
 			continue
 		}
 
-		// Ring is full this pass. Wait for the audio callback to
-		// drain. If we go too long with zero progress, the callback
-		// has likely stalled — drop the remainder rather than block
-		// the producer indefinitely.
+		// Ring is full this pass. Block until the audio callback drains space
+		// (m.drained is signaled after every callback read) instead of
+		// busy-polling at millisecond intervals — a stalled callback was
+		// turning this into a ~kHz spin. If we go too long with zero progress,
+		// the callback has likely stalled for real: give up on the stall
+		// deadline and drop the remainder rather than block the producer
+		// indefinitely.
 		if time.Since(lastProgress) > maxStallTime {
 			dropped := len(volumedSamples) - written
 			return fmt.Errorf("ring buffer stalled, dropped %d of %d samples after %v with no drain progress",
 				dropped, len(volumedSamples), maxStallTime)
 		}
-		time.Sleep(retryInterval)
+		timeout := maxStallTime - time.Since(lastProgress)
+		select {
+		case <-m.drained:
+			lastProgress = time.Now()
+		case <-time.After(timeout):
+		}
 	}
 
 	return nil
@@ -435,6 +459,15 @@ func (m *Malgo) dataCallback(pOutput []byte, frameCount uint32) {
 	samples := m.scratch[:totalSamples]
 
 	m.ringBuffer.Read(samples)
+
+	// The callback (real-time audio thread) has drained samples, so space was
+	// freed in the ring. Wake any producer blocked in Write so it can push
+	// more audio — this is what turns Write's full-ring wait into an
+	// event-driven block instead of a busy-poll.
+	select {
+	case m.drained <- struct{}{}:
+	default:
+	}
 
 	switch m.bitDepth {
 	case 16:
