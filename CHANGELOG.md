@@ -6,15 +6,25 @@ Forked and reworked as **client-only** — the encrypted Sendspin client.
 
 ### Fixed
 
-- **Malgo output: stop burning idle CPU between tracks.** The output device was
-  opened on `stream/start` but only closed in `PlayerV2.Close`, so after the
-  first track miniaudio's real-time callback kept firing at the device period —
-  converting silence — for the life of the process. `onStreamEnd` now closes
-  (and the next stream reopens) the device.
+- **Clock sync stops recovering after long idle (reintroduced, with a
+  conservative threshold).** If the server or an intermediary (NAT/load
+  balancer) silently dropped the idle connection, the connection went
+  half-open: sync probes' writes "succeeded" into the void and the blocking
+  read loop saw no error, so the client logged "sync sample timed out" on every
+  10 s burst forever and never reconnected. The periodic clock-sync loop now
+  counts consecutive bursts that get zero replies and, only after several in a
+  row (~30 s of silence), forces the connection closed to trigger teardown and
+  the Player's reconnect loop. A single silent burst or a burst skipped due to
+  sync-lock contention is never treated as a dead connection, so a healthy or
+  temporarily slow server is never reconnected needlessly (an earlier,
+  too-aggressive version could kill a live connection — a potential cause of
+  dropped audio — and was corrected).
 - **Malgo output: no more 1 ms busy-poll in `Write` when the ring is full.** A
   stalled callback turned the full-ring wait into a ~kHz spin. `Write` now
   blocks on a channel the audio callback signals after each drain, keeping the
-  50 ms stall timeout so a genuinely dead callback still errors out.
+  50 ms stall timeout so a genuinely dead callback still errors out. Covered by
+  a `-race` test that drives the write/drain handshake to rule out deadlock or
+  lost wakeups.
 - **Playback cutouts ("few seconds of audio, then ~10–15s silence, then
   resumption") from scheduler late-drop storms.** The scheduler dropped any
   buffer more than 50ms past its play time, but once the pipeline slipped that

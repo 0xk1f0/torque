@@ -1167,13 +1167,42 @@ func (r *Receiver) handleServerState(st *session.ServerState) {
 }
 
 // runTimeSyncBurst drives a sequential burst of client/time probes and feeds
+// the lowest-RTT sample into the time filter, per the spec. It reports whether
+// syncBurstResult reports how a clock-sync burst ended, so the periodic loop
+// can tell a dead connection from a benign skip.
+type syncBurstResult int
+
+const (
+	// syncBurstOK: the burst ran and received at least one reply.
+	syncBurstOK syncBurstResult = iota
+	// syncBurstSilent: the burst ran and received zero replies — a plausible
+	// dead-connection (half-open idle session) signal.
+	syncBurstSilent
+	// syncBurstSkipped: the burst did not run (another burst held the sync
+	// lock, e.g. the initial or a later role-activation burst, or the receiver
+	// is closing). This is NOT a dead-connection signal and must never trigger
+	// a reconnect on its own.
+	syncBurstSkipped
+)
+
+// reconnectAfterSilentBursts is how many consecutive fully-silent clock-sync
+// bursts (each already ~4 s of total silence) must pass before the periodic
+// loop assumes the connection is dead and forces a reconnect. A single silent
+// burst can be a transient network blip or a slow-but-alive server; several in
+// a row means the session was silently dropped (most common after a long idle
+// stretch). Reconnecting before that risks tearing down a live connection and
+// interrupting playback for no reason.
+const reconnectAfterSilentBursts = 3
+
+// runTimeSyncBurst drives a sequential burst of client/time probes and feeds
 // the lowest-RTT sample into the time filter, per the spec.
-func (r *Receiver) runTimeSyncBurst(size int) {
+func (r *Receiver) runTimeSyncBurst(size int) syncBurstResult {
 	// Only one burst at a time (see syncBurstMu). The periodic clockSyncLoop
 	// keeps the filter fresh in steady state, so a concurrent caller that loses
-	// the lock can safely skip its own burst.
+	// the lock can safely skip its own burst — and it must not be reported as a
+	// dead connection.
 	if !r.syncBurstMu.TryLock() {
-		return
+		return syncBurstSkipped
 	}
 	defer r.syncBurstMu.Unlock()
 
@@ -1217,26 +1246,58 @@ drain:
 		case <-time.After(500 * time.Millisecond):
 			log.Printf("sync sample %d/%d timed out", i+1, size)
 		case <-r.ctx.Done():
-			return
+			return syncBurstSkipped
 		}
 	}
 	if valid == 0 {
-		return
+		return syncBurstSilent
 	}
 	r.clockSync.ProcessSyncResponse(bestT1, bestT2, bestT3, bestT4)
+	return syncBurstOK
 }
 
 func (r *Receiver) clockSyncLoop() {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
+
+	// Consecutive fully-silent bursts. Used to tell a transient blip or a
+	// slow-but-alive server (no reconnect) apart from a genuinely dead,
+	// half-open idle session (reconnect after reconnectAfterSilentBursts).
+	silent := 0
 	for {
 		select {
 		case <-ticker.C:
 			// Withhold bursts while a pairing flow owns the connection so its
 			// server/time replies don't collide with pairing messages (which
 			// are read directly from the stream).
-			if !r.pairingActive.Load() {
-				r.runTimeSyncBurst(TimeSyncBurstSize)
+			if r.pairingActive.Load() {
+				continue
+			}
+			switch r.runTimeSyncBurst(TimeSyncBurstSize) {
+			case syncBurstOK:
+				silent = 0
+			case syncBurstSkipped:
+				// Not a useful signal (typically another burst held the sync
+				// lock); leave the counter as-is so a lock hiccup can never,
+				// on its own, push us over the reconnect threshold.
+			case syncBurstSilent:
+				silent++
+				log.Printf("clock sync burst %d/%d got no replies", silent, reconnectAfterSilentBursts)
+				if silent >= reconnectAfterSilentBursts {
+					// Zero replies for several bursts in a row means the
+					// connection is half-open: the server or an intermediary
+					// (NAT, LB) silently dropped the idle session. WriteMessage
+					// "succeeds" into the void and the blocking read loop sees
+					// no error on its own, so without this the client would sit
+					// logging timeouts forever on a dead connection. Close it to
+					// make the read-loop error fire, which triggers teardown and
+					// the Player's reconnect loop.
+					log.Printf("connection unresponsive after %d clock-sync bursts (likely half-open idle session); forcing reconnect", silent)
+					if r.conn != nil {
+						_ = r.conn.Close()
+					}
+					silent = 0
+				}
 			}
 		case <-r.ctx.Done():
 			return

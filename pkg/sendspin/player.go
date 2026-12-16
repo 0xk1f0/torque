@@ -168,22 +168,8 @@ func (p *Player) onStreamStart(format audio.Format) {
 	p.notifyStateChange()
 }
 
-// onStreamEnd tears down the stream's output device so miniaudio's real-time
-// callback (and its per-period sample conversion) stops running between tracks.
-// Previously the device was opened in onStreamStart but only ever closed in
-// Close(), so after the first track the callback kept firing at the device
-// period — converting silence and burning constant idle CPU until the whole
-// player shut down. Nilling p.out makes the next onStreamStart recreate it.
 func (p *Player) onStreamEnd() {
-	p.stateMu.Lock()
-	out := p.out
-	p.out = nil
-	p.stateMu.Unlock()
 	p.setState(func(s *PlayerState) { s.State = "idle" })
-
-	if out != nil {
-		_ = out.Close()
-	}
 }
 
 func (p *Player) consumeAudio(recv *Receiver) {
