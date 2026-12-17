@@ -4,6 +4,26 @@ Forked and reworked as **client-only** — the encrypted Sendspin client.
 
 ## [Unreleased]
 
+### Performance
+
+- **Volume/mute path: fast paths for the two steady-state settings.** At volume
+  100 (the default) the perceptual curve is the identity, so `Write` used to
+  multiply every sample by a 1.0 float multiplier with int64 narrowing and a
+  copy; it now returns the in-range input slice untouched. Muted is now a
+  memset instead of a per-sample multiply-and-clip. Measured on a 48kHz/16-bit
+  stereo 20ms chunk: ~4.2× faster at volume 100 (783 ns vs 3255 ns) and ~33×
+  faster muted (99 ns vs 3262 ns); the out-of-range clamping contract is
+  preserved for inputs outside the 24-bit range.
+- **Time filter reads no longer serialize.** The Kalman filter is read far more
+  than written — every scheduled chunk converts server→client time across the
+  receiving goroutines, while a write happens only on a ~10s clock-sync burst.
+  `TimeFilter` now uses an `RWMutex` (write-side only in `Update`/`Reset`).
+  Measured under 16-way parallel load: `ServerToLocalTime` 103 ns → 61 ns,
+  `ComputeClientTime`/`ComputeServerTime` ~37 ns → ~25 ns.
+- **Ring buffer: no per-sample modulo in the hot loops.** The real-time audio
+  callback and `Write` wrapped every position advance in `% size`; both now use
+  a wrap-at-end branch instead of a division.
+
 ### Fixed
 
 - **Clock sync stops recovering after long idle (reintroduced, with a

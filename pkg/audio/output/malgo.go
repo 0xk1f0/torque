@@ -81,7 +81,10 @@ func (rb *RingBuffer) Write(samples []int32) int {
 	written := 0
 	for i := 0; i < len(samples) && rb.count < rb.size; i++ {
 		rb.buffer[rb.writePos] = samples[i]
-		rb.writePos = (rb.writePos + 1) % rb.size
+		rb.writePos++
+		if rb.writePos == rb.size {
+			rb.writePos = 0
+		}
 		rb.count++
 		written++
 	}
@@ -96,7 +99,10 @@ func (rb *RingBuffer) Read(samples []int32) int {
 	read := 0
 	for i := 0; i < len(samples) && rb.count > 0; i++ {
 		samples[i] = rb.buffer[rb.readPos]
-		rb.readPos = (rb.readPos + 1) % rb.size
+		rb.readPos++
+		if rb.readPos == rb.size {
+			rb.readPos = 0
+		}
 		rb.count--
 		read++
 	}

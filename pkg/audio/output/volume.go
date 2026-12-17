@@ -21,6 +21,39 @@ func applyVolume(samples []int32, volume int, muted bool) []int32 {
 func applyVolumeScratch(samples []int32, volume int, muted bool, scratch *[]int32) []int32 {
 	multiplier := getVolumeMultiplier(volume, muted)
 
+	// Fast path: muted — the output is exact zeros regardless of input, so a
+	// memset beats a per-sample multiply-and-clip over hundreds of thousands
+	// of samples per second.
+	if muted {
+		if scratch != nil {
+			if cap(*scratch) < len(samples) {
+				*scratch = make([]int32, len(samples))
+			}
+			result := (*scratch)[:len(samples)]
+			clear(result)
+			return result
+		}
+		return make([]int32, len(samples))
+	}
+
+	// Fast path: volume 100, unmuted — the perceptual curve is the identity.
+	// Decoder output is always within the 24-bit range, so in the steady state
+	// there is nothing to compute and we can return the caller's slice
+	// untouched, skipping the float multiply, int64 narrowing, and the result
+	// copy entirely. Only out-of-range input needs the clamping pass below.
+	if multiplier == 1.0 {
+		inRange := true
+		for _, s := range samples {
+			if s > audio.Max24Bit || s < audio.Min24Bit {
+				inRange = false
+				break
+			}
+		}
+		if inRange {
+			return samples
+		}
+	}
+
 	var result []int32
 	if scratch != nil {
 		if cap(*scratch) < len(samples) {

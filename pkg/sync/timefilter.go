@@ -10,8 +10,14 @@ import (
 // TimeFilter is a two-dimensional Kalman filter that tracks clock offset and
 // drift rate between client and server using NTP-style time messages.
 // Implements the Sendspin time filter specification.
+//
+// The filter is far heavier on reads than writes: every scheduled audio chunk
+// converts server→client time (25–50/s across the receiving goroutines),
+// while a write happens only on a clock-sync burst (~every 10s). An RWMutex
+// lets those concurrent readers proceed without serializing on each other; it
+// is held write-side only in Update/Reset.
 type TimeFilter struct {
-	mu sync.Mutex
+	mu sync.RWMutex
 
 	lastUpdate int64
 
@@ -165,8 +171,8 @@ func (tf *TimeFilter) Update(measurement, maxError, timeAdded int64) {
 
 // ComputeServerTime converts a client timestamp to server time.
 func (tf *TimeFilter) ComputeServerTime(clientTime int64) int64 {
-	tf.mu.Lock()
-	defer tf.mu.Unlock()
+	tf.mu.RLock()
+	defer tf.mu.RUnlock()
 
 	dt := float64(clientTime - tf.lastUpdate)
 	effectiveDrift := 0.0
@@ -179,8 +185,8 @@ func (tf *TimeFilter) ComputeServerTime(clientTime int64) int64 {
 
 // ComputeClientTime converts a server timestamp to client time.
 func (tf *TimeFilter) ComputeClientTime(serverTime int64) int64 {
-	tf.mu.Lock()
-	defer tf.mu.Unlock()
+	tf.mu.RLock()
+	defer tf.mu.RUnlock()
 
 	effectiveDrift := 0.0
 	if tf.useDrift {
@@ -193,8 +199,8 @@ func (tf *TimeFilter) ComputeClientTime(serverTime int64) int64 {
 
 // GetError returns the estimated standard deviation of the offset in µs.
 func (tf *TimeFilter) GetError() int64 {
-	tf.mu.Lock()
-	defer tf.mu.Unlock()
+	tf.mu.RLock()
+	defer tf.mu.RUnlock()
 	v := math.Sqrt(tf.offsetCovariance)
 	if math.IsInf(v, 0) || math.IsNaN(v) {
 		return math.MaxInt64
@@ -204,8 +210,8 @@ func (tf *TimeFilter) GetError() int64 {
 
 // GetCovariance returns the offset variance in µs². Returns MaxInt64 before any update.
 func (tf *TimeFilter) GetCovariance() int64 {
-	tf.mu.Lock()
-	defer tf.mu.Unlock()
+	tf.mu.RLock()
+	defer tf.mu.RUnlock()
 	v := tf.offsetCovariance
 	if math.IsInf(v, 0) || math.IsNaN(v) {
 		return math.MaxInt64
@@ -215,8 +221,8 @@ func (tf *TimeFilter) GetCovariance() int64 {
 
 // Synced returns true after at least one measurement has been processed.
 func (tf *TimeFilter) Synced() bool {
-	tf.mu.Lock()
-	defer tf.mu.Unlock()
+	tf.mu.RLock()
+	defer tf.mu.RUnlock()
 	return tf.count > 0
 }
 
