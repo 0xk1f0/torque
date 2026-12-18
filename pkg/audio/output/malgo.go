@@ -38,6 +38,10 @@ type Malgo struct {
 	volume     int
 	muted      bool
 	ready      bool
+	// running reports whether the device has been started and not yet stopped
+	// (via Suspend). It lets Open resume a suspended device in place and lets
+	// Write refuse to block while the callback is parked.
+	running bool
 
 	// Ring buffer for callback-based playback
 	ringBuffer *RingBuffer
@@ -261,10 +265,21 @@ drained:
 
 	// If already initialized with same format, reuse the device — but
 	// re-sync to silence first: samples left in the ring from the previous
-	// stream would otherwise play at the head of the new one.
+	// stream would otherwise play at the head of the new one. If the device is
+	// suspended (stopped for idle, kept alive), restart it in place rather than
+	// rebuilding anything, which is what makes Suspend safe on drivers where
+	// full reopen is flaky.
 	if m.device != nil && m.sampleRate == sampleRate && m.channels == channels && m.bitDepth == bitDepth {
 		m.ringBuffer.Reset()
-		log.Printf("Audio output already initialized with same format, reusing device")
+		if !m.running {
+			log.Printf("Audio output resuming suspended device")
+			if err := m.device.Start(); err != nil {
+				return fmt.Errorf("failed to resume device: %w", err)
+			}
+			m.running = true
+		} else {
+			log.Printf("Audio output already initialized with same format, reusing device")
+		}
 		return nil
 	}
 
@@ -391,6 +406,7 @@ drained:
 
 	m.device = device
 	m.ready = true
+	m.running = true
 
 	log.Printf("Audio output initialized: device=%s %dHz/%dch/%d-bit period=%dms (malgo/%s)",
 		chosenLabel, sampleRate, channels, bitDepth, deviceConfig.PeriodSizeInMilliseconds, formatName(format))
@@ -413,6 +429,9 @@ func (m *Malgo) Write(samples []int32) error {
 	defer m.mu.Unlock()
 	if !m.ready {
 		return fmt.Errorf("output not initialized")
+	}
+	if !m.running {
+		return fmt.Errorf("output suspended")
 	}
 
 	const (
@@ -544,8 +563,40 @@ func (m *Malgo) closeDevice() error {
 		m.device.Uninit()
 		m.device = nil
 		m.ready = false
+		m.running = false
 	}
 	return nil
+}
+
+// Suspend pauses the output so its real-time callback stops firing between
+// streams, without destroying the driver device or the malgo context. This
+// sheds idle CPU (the callback otherwise keeps converting silence forever once
+// opened) while leaving the device open so the next Open(same format) resumes
+// it in place — avoiding the close/reopen cycle that can be flaky on ALSA/Bcm
+// backends. Caller must not be the audio callback goroutine.
+func (m *Malgo) Suspend() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.device == nil || !m.running {
+		return nil
+	}
+	if err := m.device.Stop(); err != nil {
+		return fmt.Errorf("failed to stop device for idle: %w", err)
+	}
+	m.running = false
+	// Empty the ring so a resume starts silent instead of replaying the tail
+	// of the last stream.
+	m.ringBuffer.Reset()
+	// Drop stale drain notifications so the first full-ring block after resume
+	// waits on a real callback drain, not a leftover wakeup.
+	for {
+		select {
+		case <-m.drained:
+		default:
+			return nil
+		}
+	}
 }
 
 func (m *Malgo) SetVolume(volume int) {

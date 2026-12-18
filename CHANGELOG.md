@@ -45,6 +45,15 @@ Forked and reworked as **client-only** — the encrypted Sendspin client.
   50 ms stall timeout so a genuinely dead callback still errors out. Covered by
   a `-race` test that drives the write/drain handshake to rule out deadlock or
   lost wakeups.
+- **Malgo output: stop burning idle CPU between streams, without a reopen risk.**
+  The output device was opened on `stream/start` but only closed in `Player.Close`,
+  so once playback began the real-time callback kept firing at the device period
+  forever, converting silence and holding steady CPU during idle. `Player`
+  now calls `Output.Suspend()` on `stream/end` and `Open` resumes the device in
+  place on the next stream. `Suspend` stops the existing driver device (`Stop`,
+  keeping the malgo context + device object) rather than uninit/reopen, so it
+  sheds the idle callback CPU without the close/reopen-per-track cycle that was
+  a no-audio risk on the Pi.
 - **Playback cutouts ("few seconds of audio, then ~10–15s silence, then
   resumption") from scheduler late-drop storms.** The scheduler dropped any
   buffer more than 50ms past its play time, but once the pipeline slipped that

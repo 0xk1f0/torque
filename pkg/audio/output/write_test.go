@@ -17,6 +17,7 @@ func TestMalgoWriteDrainsWithoutDeadlock(t *testing.T) {
 
 	m.mu.Lock()
 	m.ready = true
+	m.running = true
 	m.ringBuffer = NewRingBuffer(400) // much smaller than the 4000-sample submit
 	m.mu.Unlock()
 
