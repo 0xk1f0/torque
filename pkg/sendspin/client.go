@@ -1037,10 +1037,12 @@ func (r *Receiver) handleStreamClear(clear session.StreamClear) {
 }
 
 func (r *Receiver) handleStreamEnd() {
+	// Tear the stream pipeline down first so nothing is still pumping/writing
+	// audio when the callback's device is suspended.
+	r.stopStream()
 	if r.config.OnStreamEnd != nil {
 		r.config.OnStreamEnd()
 	}
-	r.stopStream()
 }
 
 // handleAudioChunk parses the player-audio header and queues the raw chunk for

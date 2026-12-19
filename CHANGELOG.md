@@ -45,15 +45,19 @@ Forked and reworked as **client-only** — the encrypted Sendspin client.
   50 ms stall timeout so a genuinely dead callback still errors out. Covered by
   a `-race` test that drives the write/drain handshake to rule out deadlock or
   lost wakeups.
-- **Malgo output: stop burning idle CPU between streams, without a reopen risk.**
-  The output device was opened on `stream/start` but only closed in `Player.Close`,
-  so once playback began the real-time callback kept firing at the device period
-  forever, converting silence and holding steady CPU during idle. `Player`
-  now calls `Output.Suspend()` on `stream/end` and `Open` resumes the device in
-  place on the next stream. `Suspend` stops the existing driver device (`Stop`,
-  keeping the malgo context + device object) rather than uninit/reopen, so it
-  sheds the idle callback CPU without the close/reopen-per-track cycle that was
-  a no-audio risk on the Pi.
+- **Malgo output: shed idle CPU between streams, with a self-healing resume.**
+  The output device was opened on `stream/start` but only ever torn down in
+  `Player.Close`, so once playback began miniaudio's real-time callback kept
+  firing at the device period forever, converting silence and holding steady
+  idle CPU. `Player` now calls `Output.Suspend()` on `stream/end`, which tear
+  down the device; the next `Open` with the same format rebuilds it. Because a
+  stop/reopen is the flaky ALSA resume path that causes "no audio" on some
+  backends (bcm2835/Hifiberry), resume is made reliable instead of trusted:
+  `dataCallback` stamps a heartbeat, and `Open` verifies the callback actually
+  runs after `InitDevice/Start` (which can report success while producing
+  silence), automatically re-initializing once and logging the recovery path if
+  it doesn't. A silent no-audio now becomes a detected, retried, logged
+  condition rather than dead air.
 - **Playback cutouts ("few seconds of audio, then ~10–15s silence, then
   resumption") from scheduler late-drop storms.** The scheduler dropped any
   buffer more than 50ms past its play time, but once the pipeline slipped that

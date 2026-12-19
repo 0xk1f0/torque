@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -38,10 +39,12 @@ type Malgo struct {
 	volume     int
 	muted      bool
 	ready      bool
-	// running reports whether the device has been started and not yet stopped
-	// (via Suspend). It lets Open resume a suspended device in place and lets
-	// Write refuse to block while the callback is parked.
-	running bool
+
+	// lastCB is a token updated (UnixNano) every time the real-time callback
+	// runs. Open uses it to verify that a freshly initiated/started device is
+	// actually driving output, so a backend that reports success but silently
+	// fails to run the callback ("no audio") can be detected and re-inited.
+	lastCB int64
 
 	// Ring buffer for callback-based playback
 	ringBuffer *RingBuffer
@@ -248,8 +251,11 @@ func matchDevice(devices []PlaybackDevice, requested string) (*PlaybackDevice, e
 }
 
 func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
+	// NOTE: unlike most methods, Open manages m.mu explicitly so it can release
+	// the lock while verifying the callback heartbeat (up to 2 s) after
+	// startDevice. Do NOT add `defer m.mu.Unlock()` here; every return path
+	// unlocks before returning.
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	// Drop any drain notifications left over from a previous stream/format so
 	// the first full-ring block on the new device waits on a fresh callback
@@ -263,31 +269,27 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
 	}
 drained:
 
-	// If already initialized with same format, reuse the device — but
-	// re-sync to silence first: samples left in the ring from the previous
-	// stream would otherwise play at the head of the new one. If the device is
-	// suspended (stopped for idle, kept alive), restart it in place rather than
-	// rebuilding anything, which is what makes Suspend safe on drivers where
-	// full reopen is flaky.
+	// If a device is already open and running the same format, reuse it —
+	// re-syncing to silence first (samples left in the ring from the previous
+	// stream would otherwise play at the head of the new one). This is the hot
+	// path for a stream restart while the device never went idle.
 	if m.device != nil && m.sampleRate == sampleRate && m.channels == channels && m.bitDepth == bitDepth {
 		m.ringBuffer.Reset()
-		if !m.running {
-			log.Printf("Audio output resuming suspended device")
-			if err := m.device.Start(); err != nil {
-				return fmt.Errorf("failed to resume device: %w", err)
-			}
-			m.running = true
-		} else {
-			log.Printf("Audio output already initialized with same format, reusing device")
-		}
+		log.Printf("Audio output already initialized with same format, reusing device")
+		m.mu.Unlock()
 		return nil
 	}
 
-	// If format changed, reinitialize
+	// Otherwise a (re)init: tear down any old device — either a format change
+	// or a device closed for idle by Suspend — then build a fresh one on the
+	// same context. A clean re-init is the most reliable way to bring the
+	// device back (resuming via the backend's internal stop->start is the
+	// flaky path), and it is the same code path that first opened it.
 	if m.device != nil {
 		log.Printf("Format change detected (%dHz/%dch/%dbit -> %dHz/%dch/%dbit), reinitializing device",
 			m.sampleRate, m.channels, m.bitDepth, sampleRate, channels, bitDepth)
 		if err := m.closeDevice(); err != nil {
+			m.mu.Unlock()
 			return fmt.Errorf("failed to close old device: %w", err)
 		}
 	}
@@ -295,6 +297,7 @@ drained:
 	if m.malgoCtx == nil {
 		ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
 		if err != nil {
+			m.mu.Unlock()
 			return fmt.Errorf("failed to initialize malgo context: %w", err)
 		}
 		m.malgoCtx = ctx
@@ -309,13 +312,59 @@ drained:
 	case 32:
 		format = malgo.FormatS32
 	default:
+		m.mu.Unlock()
 		return fmt.Errorf("unsupported bit depth: %d (supported: 16, 24, 32)", bitDepth)
 	}
 
-	// Create ring buffer (80ms capacity - tuned for Music Assistant)
-	bufferSamples := (sampleRate * channels * 80) / 1000
-	m.ringBuffer = NewRingBuffer(bufferSamples)
+	m.ringBuffer = NewRingBuffer((sampleRate * channels * 80) / 1000)
 
+	// Capture the callback heartbeat before Init/Start so verification below
+	// can observe it actually advance.
+	before := atomic.LoadInt64(&m.lastCB)
+	label, err := m.startDeviceLocked(sampleRate, channels, bitDepth, format)
+	m.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("failed to initialize playback device: %w", err)
+	}
+
+	// InitDevice/Start can report success while the backend silently fails to
+	// run the real-time callback (a known failure mode on some ALSA/bcm2835
+	// paths after a stop/reopen) — that is literally the "no audio" symptom.
+	// Verify the callback is really running and recover with one clean re-init
+	// if it isn't, so a silent failure becomes a detected, logged,
+	// automatically-retried one instead of dead air.
+	if !m.callbackAdvanced(before, 2*time.Second) {
+		log.Printf("Audio output: callback did not start on first init; re-initializing device")
+		m.mu.Lock()
+		if cerr := m.closeDevice(); cerr != nil {
+			m.mu.Unlock()
+			return fmt.Errorf("re-init: failed to close device: %w", cerr)
+		}
+		before2 := atomic.LoadInt64(&m.lastCB)
+		label2, err2 := m.startDeviceLocked(sampleRate, channels, bitDepth, format)
+		m.mu.Unlock()
+		if err2 != nil {
+			return fmt.Errorf("audio output re-init failed: %w", err2)
+		}
+		_ = label2
+		if !m.callbackAdvanced(before2, 2*time.Second) {
+			return fmt.Errorf("audio output callback failed to start, even after device re-init")
+		}
+		log.Printf("Audio output recovered after device re-init")
+	}
+
+	log.Printf("Audio output initialized: device=%s %dHz/%dch/%d-bit period=%dms (malgo/%s)",
+		label, sampleRate, channels, bitDepth, 20, formatName(format))
+
+	return nil
+}
+
+// startDeviceLocked creates and starts the playback device for the requested
+// format on the current context, then publishes the stream format before
+// startDevice is called so the real-time callback never observes unset fields
+// (checked under -race). The stream format must already be validated. Caller
+// must hold m.mu. Returns a human-readable device label for logging.
+func (m *Malgo) startDeviceLocked(sampleRate, channels, bitDepth int, format malgo.FormatType) (string, error) {
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Playback)
 	deviceConfig.Playback.Format = format
 	deviceConfig.Playback.Channels = uint32(channels)
@@ -327,20 +376,15 @@ drained:
 	// round the requested 10 ms period to a different internal value and
 	// then stall the audio callback after a few invocations. Asking for
 	// 20 ms lands inside the safer range used by miniaudio's own backend
-	// defaults (see CHANGES.md: PulseAudio default raised to 25 ms in
-	// v0.11.8 to work around PipeWire glitches) and gives the driver
-	// enough headroom that the negotiated period matches what we asked
-	// for. ~20 ms of added pipeline latency is invisible inside Sendspin's
-	// 200+ ms scheduler budget.
+	// defaults and gives the driver enough headroom that the negotiated
+	// period matches what we asked. ~20 ms of added pipeline latency is
+	// invisible inside Sendspin's 200+ ms scheduler budget.
 	deviceConfig.PeriodSizeInMilliseconds = 20
 
-	// Resolve the playback device. When m.deviceName is empty, miniaudio's
-	// enumerated default is picked (and logged so the operator knows what
-	// they're getting). When non-empty, the device must exist or Open fails
-	// loudly — silent fallback defeats the point of the knob.
+	// Resolve the playback device (see matchDevice).
 	infos, err := m.malgoCtx.Devices(malgo.Playback)
 	if err != nil {
-		return fmt.Errorf("enumerate playback devices: %w", err)
+		return "", fmt.Errorf("enumerate playback devices: %w", err)
 	}
 	catalog := make([]PlaybackDevice, 0, len(infos))
 	for _, info := range infos {
@@ -352,18 +396,15 @@ drained:
 	}
 	chosen, err := matchDevice(catalog, m.deviceName)
 	if err != nil {
-		return err
+		return "", err
 	}
+
 	// Hand miniaudio a pointer to the selected device ID, pinned across the
-	// cgo call so Go 1.21+'s pointer check accepts it.
-	//
-	// Pinning &chosen.ID[0] directly would fail: chosen is an element inside
-	// a []PlaybackDevice, and the containing heap object also holds the Go
-	// string Name — whose backing bytes are another Go pointer that cgo's
-	// recursive scan would find unpinned and reject. Copying the ID bytes
-	// into a standalone []byte isolates the pointer target: a byte slice's
-	// backing array contains only bytes (no further Go pointers), so the
-	// scan finds nothing to complain about.
+	// cgo call so Go 1.21+'s pointer check accepts it. Pinning &chosen.ID[0]
+	// directly would fail because chosen lives inside a []PlaybackDevice whose
+	// containing heap object also holds the Go string Name, which cgo's
+	// recursive scan would find unpinned. Copying the ID bytes into a
+	// standalone []byte isolates the pointer target.
 	var pinner runtime.Pinner
 	defer pinner.Unpin()
 	chosenLabel := "(miniaudio default)"
@@ -381,37 +422,63 @@ drained:
 	onSamples := func(pOutputSample, pInputSamples []byte, frameCount uint32) {
 		m.dataCallback(pOutputSample, frameCount)
 	}
-
-	deviceCallbacks := malgo.DeviceCallbacks{
-		Data: onSamples,
-	}
+	deviceCallbacks := malgo.DeviceCallbacks{Data: onSamples}
 
 	device, err := malgo.InitDevice(m.malgoCtx.Context, deviceConfig, deviceCallbacks)
 	if err != nil {
-		return fmt.Errorf("failed to initialize playback device: %w", err)
+		return "", err
 	}
 
 	// Publish the stream format before starting the device: malgo spawns the
 	// audio callback on its own thread when device.Start() is called, and
-	// dataCallback reads m.channels/m.bitDepth. Assigning them first means the
-	// callback can never observe them unset, even under -race.
+	// dataCallback reads m.channels/m.bitDepth.
 	m.sampleRate = sampleRate
 	m.channels = channels
 	m.bitDepth = bitDepth
 
 	if err := device.Start(); err != nil {
 		device.Uninit()
-		return fmt.Errorf("failed to start device: %w", err)
+		return "", err
 	}
 
 	m.device = device
 	m.ready = true
-	m.running = true
+	return chosenLabel, nil
+}
 
-	log.Printf("Audio output initialized: device=%s %dHz/%dch/%d-bit period=%dms (malgo/%s)",
-		chosenLabel, sampleRate, channels, bitDepth, deviceConfig.PeriodSizeInMilliseconds, formatName(format))
+// callbackAdvanced reports whether the real-time audio callback has run at
+// least once since the given heartbeat snapshot within the timeout. Used by
+// Open to confirm a freshly created/started device is driving output and not
+// just reporting a successful init.
+func (m *Malgo) callbackAdvanced(since int64, within time.Duration) bool {
+	deadline := time.Now().Add(within)
+	for {
+		if atomic.LoadInt64(&m.lastCB) > since {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
 
-	return nil
+// Suspend closes the device (stopping its real-time callback) so it stops
+// burning idle CPU between streams — the callback would otherwise keep firing
+// at the device period, converting silence, for the life of the process. It
+// fully releases the ALSA device; the next Open with the same format rebuilds
+// it through the normal (now heartbeat-verified) init path. Caller must not be
+// the audio callback goroutine; serialized with Write by m.mu. The callback
+// thread never takes m.mu, so device.Stop() inside closeDevice cannot
+// deadlock here.
+func (m *Malgo) Suspend() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.device == nil {
+		return nil
+	}
+	log.Printf("Audio output going idle: closing device")
+	return m.closeDevice()
 }
 
 // Write queues audio samples for playback.
@@ -429,9 +496,6 @@ func (m *Malgo) Write(samples []int32) error {
 	defer m.mu.Unlock()
 	if !m.ready {
 		return fmt.Errorf("output not initialized")
-	}
-	if !m.running {
-		return fmt.Errorf("output suspended")
 	}
 
 	const (
@@ -477,6 +541,10 @@ func (m *Malgo) Write(samples []int32) error {
 // it must not allocate in the steady state: scratch is grown once and reused
 // (miniaudio calls the callback from a single thread per device).
 func (m *Malgo) dataCallback(pOutput []byte, frameCount uint32) {
+	// Heartbeat: lets Open verify the callback is actually running after a
+	// device init/start (see callbackAdvanced).
+	atomic.StoreInt64(&m.lastCB, time.Now().UnixNano())
+
 	totalSamples := int(frameCount) * m.channels
 	if cap(m.scratch) < totalSamples {
 		m.scratch = make([]int32, totalSamples)
@@ -563,40 +631,8 @@ func (m *Malgo) closeDevice() error {
 		m.device.Uninit()
 		m.device = nil
 		m.ready = false
-		m.running = false
 	}
 	return nil
-}
-
-// Suspend pauses the output so its real-time callback stops firing between
-// streams, without destroying the driver device or the malgo context. This
-// sheds idle CPU (the callback otherwise keeps converting silence forever once
-// opened) while leaving the device open so the next Open(same format) resumes
-// it in place — avoiding the close/reopen cycle that can be flaky on ALSA/Bcm
-// backends. Caller must not be the audio callback goroutine.
-func (m *Malgo) Suspend() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.device == nil || !m.running {
-		return nil
-	}
-	if err := m.device.Stop(); err != nil {
-		return fmt.Errorf("failed to stop device for idle: %w", err)
-	}
-	m.running = false
-	// Empty the ring so a resume starts silent instead of replaying the tail
-	// of the last stream.
-	m.ringBuffer.Reset()
-	// Drop stale drain notifications so the first full-ring block after resume
-	// waits on a real callback drain, not a leftover wakeup.
-	for {
-		select {
-		case <-m.drained:
-		default:
-			return nil
-		}
-	}
 }
 
 func (m *Malgo) SetVolume(volume int) {

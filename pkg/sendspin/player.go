@@ -169,10 +169,10 @@ func (p *Player) onStreamStart(format audio.Format) {
 }
 
 func (p *Player) onStreamEnd() {
-	// Suspend the output (stop its real-time callback) so it stops burning idle
-	// CPU between tracks, while keeping the driver device open so the next
-	// stream resumes it in place — no close/reopen cycle, so audio keeps
-	// playing (the reopen-per-track approach was a no-audio risk on the Pi).
+	// Suspend the output (tear down its device) so its real-time callback
+	// stops burning idle CPU between streams. Open() on the next stream
+	// rebuilds it and verifies the callback actually started, so a flaky
+	// re-init is detected and retried rather than silent no-audio.
 	p.stateMu.Lock()
 	out := p.out
 	p.stateMu.Unlock()
