@@ -169,18 +169,6 @@ func (p *Player) onStreamStart(format audio.Format) {
 }
 
 func (p *Player) onStreamEnd() {
-	// Suspend the output (tear down its device) so its real-time callback
-	// stops burning idle CPU between streams. Open() on the next stream
-	// rebuilds it and verifies the callback actually started, so a flaky
-	// re-init is detected and retried rather than silent no-audio.
-	p.stateMu.Lock()
-	out := p.out
-	p.stateMu.Unlock()
-	if out != nil {
-		if err := out.Suspend(); err != nil {
-			p.notifyError(fmt.Errorf("suspend output: %w", err))
-		}
-	}
 	p.setState(func(s *PlayerState) { s.State = "idle" })
 }
 
