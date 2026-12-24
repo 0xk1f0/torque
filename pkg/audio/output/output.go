@@ -10,3 +10,9 @@ type Output interface {
 	SetVolume(volume int)
 	SetMuted(muted bool)
 }
+
+// Suspender is implemented by outputs that can release their device while no
+// stream is active. A following Open must bring the device back.
+type Suspender interface {
+	Suspend() error
+}

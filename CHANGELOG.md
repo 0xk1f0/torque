@@ -26,6 +26,14 @@ Forked and reworked as **client-only** — the encrypted Sendspin client.
 
 ### Fixed
 
+- **No audio after a reconnect.** Receivers rebuilt by the reconnect loop were
+  missing the player's stream and command handlers, so `stream/start` never
+  opened the output and server volume/mute was ignored. Playback only survived
+  because the device was never closed, which is why every idle-CPU fix that
+  closed it caused silence.
+- **Idle CPU: the output device is released when nothing is playing.** It is
+  closed 10 s after a stream ends or the connection drops, and the next
+  `stream/start` reopens it.
 - **Clock sync stops recovering after long idle (reintroduced, with a
   conservative threshold).** If the server or an intermediary (NAT/load
   balancer) silently dropped the idle connection, the connection went

@@ -35,7 +35,21 @@ type Player struct {
 	cancel context.CancelFunc
 
 	capsResolved bool
+
+	// outMu serializes opening the output against the idle timer suspending
+	// it, so a late suspend can never close a device a new stream just opened.
+	// Lock order: outMu, then stateMu.
+	outMu stdsync.Mutex
+	// idleTimer suspends the output idleDelay after the last stream ended.
+	// idleGen invalidates a timer that already fired. Both guarded by stateMu.
+	idleDelay time.Duration
+	idleTimer *time.Timer
+	idleGen   uint64
 }
+
+// defaultIdleDelay is how long the output stays open after a stream ends. It
+// is long enough that track changes and seeks reuse the running device.
+const defaultIdleDelay = 10 * time.Second
 
 // NewPlayer builds a Player.
 func NewPlayer(config Config) (*Player, error) {
@@ -63,10 +77,11 @@ func NewPlayer(config Config) (*Player, error) {
 	}
 
 	return &Player{
-		config: config,
-		store:  config.Store,
-		ctx:    ctx,
-		cancel: cancel,
+		config:    config,
+		store:     config.Store,
+		ctx:       ctx,
+		cancel:    cancel,
+		idleDelay: defaultIdleDelay,
 		state: PlayerState{
 			State:     "idle",
 			Volume:    volume,
@@ -76,27 +91,38 @@ func NewPlayer(config Config) (*Player, error) {
 	}, nil
 }
 
-// Connect dials the server and starts the playback pipeline.
-func (p *Player) Connect() error {
-	p.ensureCapsResolved()
+// receiverConfig returns the config for a new Receiver with the player's own
+// stream and command handlers installed. Every receiver, initial or
+// reconnected, must be built from it: one without these handlers never opens
+// the output and ignores server volume/mute.
+func (p *Player) receiverConfig() Config {
 	cfg := p.config
 	cfg.OnStreamStart = p.onStreamStart
 	cfg.OnStreamEnd = p.onStreamEnd
-	cfg.OnCommand = func(cmd session.PlayerCommand) {
-		switch cmd.Command {
-		case session.PlayerCmdVolume:
-			if cmd.Volume != nil {
-				_ = p.SetVolume(*cmd.Volume)
-			}
-		case session.PlayerCmdMute:
-			if cmd.Mute != nil {
-				_ = p.Mute(*cmd.Mute)
-			}
-		case session.PlayerCmdSetOutputDelay:
-			// Ignore in the high-level player; OutputDelayMs is static here.
-		}
-	}
+	cfg.OnCommand = p.onCommand
 	cfg.Output = nil
+	return cfg
+}
+
+func (p *Player) onCommand(cmd session.PlayerCommand) {
+	switch cmd.Command {
+	case session.PlayerCmdVolume:
+		if cmd.Volume != nil {
+			_ = p.SetVolume(*cmd.Volume)
+		}
+	case session.PlayerCmdMute:
+		if cmd.Mute != nil {
+			_ = p.Mute(*cmd.Mute)
+		}
+	case session.PlayerCmdSetOutputDelay:
+		// Ignore in the high-level player; OutputDelayMs is static here.
+	}
+}
+
+// Connect dials the server and starts the playback pipeline.
+func (p *Player) Connect() error {
+	p.ensureCapsResolved()
+	cfg := p.receiverConfig()
 
 	recv, err := NewReceiver(cfg)
 	if err != nil {
@@ -141,7 +167,11 @@ func (p *Player) ensureCapsResolved() {
 
 // onStreamStart opens the output at the negotiated format.
 func (p *Player) onStreamStart(format audio.Format) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+
 	p.stateMu.Lock()
+	p.cancelIdleLocked()
 	if p.out == nil {
 		p.out = p.config.Output
 		if p.out == nil {
@@ -153,6 +183,7 @@ func (p *Player) onStreamStart(format audio.Format) {
 
 	if err := out.Open(format.SampleRate, format.Channels, format.BitDepth); err != nil {
 		p.notifyError(fmt.Errorf("open output: %w", err))
+		p.scheduleIdle()
 		return
 	}
 	p.stateMu.Lock()
@@ -169,7 +200,47 @@ func (p *Player) onStreamStart(format audio.Format) {
 }
 
 func (p *Player) onStreamEnd() {
+	p.scheduleIdle()
 	p.setState(func(s *PlayerState) { s.State = "idle" })
+}
+
+// scheduleIdle arranges for the output to be suspended after idleDelay unless
+// another stream starts first. An open device otherwise keeps firing its
+// real-time callback, converting silence, for the life of the process.
+func (p *Player) scheduleIdle() {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	p.cancelIdleLocked()
+	if p.ctx.Err() != nil {
+		return
+	}
+	gen := p.idleGen
+	p.idleTimer = time.AfterFunc(p.idleDelay, func() { p.suspendIfIdle(gen) })
+}
+
+// cancelIdleLocked stops a pending suspend. Caller must hold stateMu.
+func (p *Player) cancelIdleLocked() {
+	p.idleGen++
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+		p.idleTimer = nil
+	}
+}
+
+func (p *Player) suspendIfIdle(gen uint64) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	p.stateMu.Lock()
+	out, stale := p.out, gen != p.idleGen
+	p.stateMu.Unlock()
+	if stale {
+		return
+	}
+	if s, ok := out.(output.Suspender); ok {
+		if err := s.Suspend(); err != nil {
+			p.notifyError(fmt.Errorf("suspend output: %w", err))
+		}
+	}
 }
 
 func (p *Player) consumeAudio(recv *Receiver) {
@@ -205,6 +276,8 @@ func (p *Player) runReconnectLoop(initial *Receiver) {
 			return
 		case <-current.Done():
 		}
+		// A dropped connection ends the stream without a stream/end.
+		p.scheduleIdle()
 		p.setState(func(s *PlayerState) { s.Connected = false; s.State = "reconnecting" })
 
 		next, ok := p.reconnectWithBackoff()
@@ -238,8 +311,7 @@ func (p *Player) reconnectWithBackoff() (*Receiver, bool) {
 			return nil, false
 		case <-time.After(jittered):
 		}
-		cfg2 := p.config
-		cfg2.Output = nil
+		cfg2 := p.receiverConfig()
 		if cfg.Rediscover != nil {
 			if addr, err := cfg.Rediscover(p.ctx); err == nil && addr != "" {
 				cfg2.ServerAddr = addr
@@ -388,6 +460,7 @@ func (p *Player) Status() PlayerState {
 func (p *Player) Close() error {
 	p.cancel()
 	p.stateMu.Lock()
+	p.cancelIdleLocked()
 	recv := p.recv
 	out := p.out
 	p.stateMu.Unlock()

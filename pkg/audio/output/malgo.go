@@ -535,6 +535,19 @@ func (m *Malgo) Close() error {
 	return nil
 }
 
+// Suspend closes the device, stopping its real-time callback, but keeps the
+// malgo context. The next Open builds a fresh device through the same path as
+// the first one.
+func (m *Malgo) Suspend() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.device == nil {
+		return nil
+	}
+	log.Printf("Audio output idle: closing device")
+	return m.closeDevice()
+}
+
 // closeDevice stops and uninitializes the device; caller must hold m.mu.
 func (m *Malgo) closeDevice() error {
 	if m.device != nil {
