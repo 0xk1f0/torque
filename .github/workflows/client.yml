@@ -49,7 +49,10 @@ jobs:
             goarch: amd64
             goarm: ""
             cc: ""
+            # dpkg_arch empty = native amd64 deps (no cross toolchain).
             dpkg_arch: ""
+            # Trixie generic Debian port this cell's .deb targets ("" = no .deb).
+            deb_arch: amd64
             triplet: ""
             cgo_cflags: ""
             expect_cpu: ""
@@ -59,6 +62,7 @@ jobs:
             goarm: ""
             cc: aarch64-linux-gnu-gcc
             dpkg_arch: arm64
+            deb_arch: arm64
             triplet: aarch64-linux-gnu
             cgo_cflags: ""
             expect_cpu: ""
@@ -68,6 +72,7 @@ jobs:
             goarm: "7"
             cc: arm-linux-gnueabihf-gcc
             dpkg_arch: armhf
+            deb_arch: armhf
             triplet: arm-linux-gnueabihf
             cgo_cflags: -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard
             expect_cpu: v7
@@ -77,11 +82,14 @@ jobs:
           # than assert Tag_CPU_arch, because this cell links Ubuntu's armhf
           # (armv7-baseline) crt/libgcc, which bumps the ELF tag to v7. Genuine
           # armv6 runtime compatibility needs an armv6 userspace (Raspbian).
+          # deb_arch deliberately empty: armv6 has no standard Debian port (that
+          # space is Raspbian's), so it ships as a raw binary only.
           - name: linux-armv6
             goarch: arm
             goarm: "6"
             cc: arm-linux-gnueabihf-gcc
             dpkg_arch: armhf
+            deb_arch: ""
             triplet: arm-linux-gnueabihf
             cgo_cflags: -march=armv6 -mfpu=vfp -mfloat-abi=hard
             expect_cpu: ""
@@ -173,8 +181,95 @@ jobs:
           esac
         fi
 
+    # Stage the binary into dist/, then sidecar a raw sha256 checksum of it
+    # (e.g. torque-linux-amd64.sha256). The checksum covers the binary file
+    # itself, byte-for-byte, so a downloader can verify it before running.
+    - name: Stage + checksum binary
+      run: |
+        set -eu
+        mkdir -p dist
+        mv torque-${{ matrix.name }} dist/
+        (cd dist && sha256sum torque-${{ matrix.name }}) > dist/torque-${{ matrix.name }}.sha256
+
+    # For the standard Debian 13 "trixie" ports (amd64/arm64/armhf) also build
+    # a .deb. armv6 has no generic Debian port (that's Raspbian's space), so it
+    # is deliberately skipped here and ships as a raw binary only.
+    - name: Build Debian package (trixie)
+      if: matrix.deb_arch != ''
+      run: |
+        set -eu
+        ./scripts/package-deb.sh \
+          dist/torque-${{ matrix.name }} \
+          ${{ matrix.deb_arch }} \
+          "${{ steps.version.outputs.VERSION }}" \
+          dist
+
     - name: Upload sendspin client
       uses: actions/upload-artifact@v7
       with:
         name: torque-${{ matrix.name }}
-        path: torque-${{ matrix.name }}
+        path: dist/
+
+  # Pinned pre-release: each manual run force-updates ONE pre-release (fixed
+  # "nightly" tag) at HEAD so it always mirrors the latest snapshot, and uploads
+  # every binary, its raw .sha256, a combined SHA256SUMS, and the trixie .debs.
+  release:
+    name: Publish pinned pre-release
+    needs: [ test, build ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: Get version
+      id: version
+      run: echo "VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" >> "$GITHUB_OUTPUT"
+
+    - name: Download artifacts
+      uses: actions/download-artifact@v7
+      with:
+        path: dist
+        merge-multiple: true
+
+    - name: Generate combined SHA256SUMS
+      run: |
+        set -eu
+        cd dist
+        sha256sum torque-* > SHA256SUMS
+        cat SHA256SUMS
+
+    - name: Publish pinned pre-release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -eu
+        tag=nightly
+        version=${{ steps.version.outputs.VERSION }}
+
+        # Pin the tag to THIS commit so the pre-release always reflects the
+        # latest manual-run snapshot.
+        git tag -f "$tag" HEAD
+        git push --force origin "refs/tags/$tag" || true
+
+        title="torque pre-release ($version)"
+        printf '%s\n' \
+          "Automated pre-release from the manual 'Build all Targets' run." \
+          "" \
+          "Artifacts (raw SHA256 checksums in SHA256SUMS):" \
+          "  - binaries + .sha256 sidecars" \
+          "  - Debian 13 trixie .deb packages" \
+          "  - combined SHA256SUMS" > /tmp/notes.md
+
+        if gh release view "$tag" >/dev/null 2>&1; then
+          # Update in place and clobber assets so stale bits never linger.
+          gh release edit "$tag" --prerelease --title "$title" --notes-file /tmp/notes.md
+          gh release upload "$tag" dist/* --clobber || true
+        else
+          gh release create "$tag" dist/* --prerelease --title "$title" --notes-file /tmp/notes.md
+        fi
+
+        echo "Pre-release updated:"
+        gh release view "$tag"

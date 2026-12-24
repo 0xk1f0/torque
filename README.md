@@ -88,6 +88,47 @@ sudo systemctl daemon-reload && sudo systemctl enable --now torque
 
 Configure the server and options in `/etc/default/torque`.
 
+## Debian packages (Debian 13 trixie)
+
+Each manual run of `.github/workflows/client.yml` also builds a `.deb` for
+every generic Debian port (`amd64`, `arm64`, `armhf`; armv6 is Raspbian-only
+and ships as a raw binary). Install one straight from the pre-release:
+
+```bash
+sudo apt install ./torque_<version>_amd64.deb
+```
+
+The package installs `/usr/bin/torque`, declares `libopus0` and `libasound2`
+as dependencies, ships a systemd unit (`torque.service` running as an
+unprivileged `torque` user/`audio` group), and drops the default config at
+`/etc/default/torque` (a conffile, so upgrades keep your edits). The daemon
+persists its client state — identity key, pairing PSKs, and player
+volume/mute in `store.json` — under `/var/lib/torque` (created and owned by
+`torque:audio`; `StateDirectory=torque` sets it up on start, so volume state
+survives restarts). The service is not auto-enabled; configure the server and
+start it with:
+
+```bash
+sudo systemctl edit --full torque   # set TORQUE_SERVER / TORQUE_OPTS (see /etc/default/torque)
+sudo systemctl enable --now torque
+```
+
+## Pre-releases
+
+Triggering **Build all Targets** (`workflow_dispatch`) builds every
+architecture, computes raw SHA256 checksums, packages the trixie `.deb`s, and
+then force-updates a single pinned pre-release (tag `nightly`) at `HEAD` with
+all of it:
+
+- `torque-linux-{amd64,arm64,armv7,armv6}` — the binaries
+- `torque-linux-*.sha256` — raw per-binary SHA256 checksums
+- `SHA256SUMS` — combined checksums for every artifact
+- `torque_<version>_{amd64,arm64,armhf}.deb` — Debian 13 trixie packages
+
+The pre-release tag is force-pinned to the commit of the latest run, so it
+always mirrors the newest snapshot rather than accumulating one release per
+build.
+
 ## License
 
 [LICENSE](LICENSE) (Community Specification License 1.0).

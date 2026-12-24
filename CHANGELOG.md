@@ -4,6 +4,18 @@ Forked and reworked as **client-only** — the encrypted Sendspin client.
 
 ## [Unreleased]
 
+### Added
+
+- **Pinned pre-release on manual runs.** Triggering the `Build all Targets`
+  workflow now force-updates a single pinned pre-release (`nightly` tag) at
+  `HEAD`, uploading every binary, its raw `.sha256` checksum, a combined
+  `SHA256SUMS`, and Debian 13 ("trixie") `.deb` packages
+  (`scripts/package-deb.sh`, amd64/arm64/armhf).
+- **The `.deb` installs a systemd unit** (`torque.service`), the
+  `/etc/default/torque` conffile, and a postinst that creates the unprivileged
+  `torque` runtime user — install the package and `systemctl enable --now
+  torque`.
+
 ### Performance
 
 - **Volume/mute path: fast paths for the two steady-state settings.** At volume

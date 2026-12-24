@@ -1,0 +1,26 @@
+[Unit]
+Description=Torque (Sendspin client)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Installed as a conffile by scripts/package-deb.sh (per-user settings).
+EnvironmentFile=/etc/default/torque
+# Deb-built binary lives in /usr/bin (the repository's scripts/systemd/
+# torque.service targets /usr/local/bin for the manual tarball install).
+ExecStart=/usr/bin/torque --identity /var/lib/torque/identity --server '${TORQUE_SERVER}' $TORQUE_OPTS
+# torque persists its identity key, pairing PSKs, and player volume/mute to
+# store.json alongside the identity (defaults to the user's home). A system
+# user has no writable home, so we pin both HOME and --identity into /var/lib
+# and let StateDirectory= create it, owned by torque:audio, on every start.
+Environment=HOME=/var/lib/torque
+StateDirectory=torque
+Restart=on-failure
+RestartSec=5s
+# Created by the package's postinst as an unprivileged system user.
+User=torque
+Group=audio
+
+[Install]
+WantedBy=multi-user.target
